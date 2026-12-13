@@ -17,9 +17,10 @@ const logger = require("../logger");
  *   tenant:{superClientId}:plan:{planId}                — staff with that plan
  *   tenant:{superClientId}:table:{tableId}              — staff with that table
  *   user:{userId}                                       — per-user direct
+ *   guest:table:{tableId}                               — guests seated at that table
  *
  * The recipient resolver never emits itself; it returns a list of
- * { userIds, rooms, playSound } that the caller passes to
+ * { userIds, rooms, silentRooms, playSound } that the caller passes to
  * `emitToRecipients`.
  */
 
@@ -29,6 +30,7 @@ const deliverersRoom = (id) => `tenant:${id}:deliverers`;
 const planRoom = (id, planId) => `tenant:${id}:plan:${planId}`;
 const tableRoom = (id, tableId) => `tenant:${id}:table:${tableId}`;
 const userRoom = (id) => `user:${id}`;
+const guestTableRoom = (tableId) => `guest:table:${tableId}`;
 
 /**
  * Load the minimum set of staff we need to make a routing decision.
@@ -62,7 +64,7 @@ const superClientPrefs = (superClient) => {
  * @param {object} [args.order]           hydrated order (table.plan populated)
  * @param {object} [args.table]           hydrated table (plan populated)
  * @param {string} [args.actorUserId]     user who performed the action — excluded from fan-out
- * @returns {{ rooms: string[], userIds: string[], playSound: boolean }}
+ * @returns {{ rooms: string[], silentRooms: string[], userIds: string[], playSound: boolean }}
  */
 const resolveRecipients = async ({
   event,
@@ -75,7 +77,11 @@ const resolveRecipients = async ({
 }) => {
   const rooms = new Set();
   const userIds = new Set();
-  let playSound = true;
+  // Rooms that still get the event but without toast/ring. Used for the
+  // owner's own mute toggles: the owner's lists keep updating live and the
+  // bell keeps a record, but nothing pops or rings. A muted owner must never
+  // silence staff or guests, so this is per room, not global.
+  const silentRooms = new Set();
 
   // Skip the actor in every branch.
   const isActor = (id) =>
@@ -109,6 +115,24 @@ const resolveRecipients = async ({
     return false;
   };
 
+  // The owner always receives the event in their own room; when they muted
+  // this category it arrives silent (no toast, no ring).
+  const addOwner = (muted) => {
+    if (!sc || isActor(sc._id)) return;
+    const room = userRoom(sc._id);
+    if (muted) silentRooms.add(room);
+    else {
+      rooms.add(room);
+      userIds.add(String(sc._id));
+    }
+  };
+
+  // Guests follow their own table's order through a per-table room. They
+  // never join staff/owner rooms, so they only see their own table.
+  const addGuestTable = () => {
+    if (tableId) rooms.add(guestTableRoom(tableId));
+  };
+
   // Per-user preference reader
   const staffWants = (staffMember, key) => {
     const prefs = staffMember.notifications || {};
@@ -116,11 +140,14 @@ const resolveRecipients = async ({
   };
 
   if (event === "newOrder") {
-    // Preparers get it.
+    // Preparers get it. In the delivery-only flow there is no preparation
+    // step: the first staff action is "deliver", so deliverers get it.
+    const newOrderRole =
+      sc?.orderFlow === "delivery-only" ? "deliverer" : "preparer";
     for (const s of staffList) {
       if (isActor(s._id)) continue;
       const role = s.staffRole || "both";
-      if (role !== "preparer" && role !== "both") continue;
+      if (role !== newOrderRole && role !== "both") continue;
       if (!staffWants(s, "newOrder")) continue;
       if (!inScope(s)) continue;
 
@@ -133,15 +160,9 @@ const resolveRecipients = async ({
     // (productUpdated, tenantConfigChanged, deleteOrder). Emitting a
     // role-filtered event to the tenant room reaches every staff member,
     // which defeats the role filter.
-    if (!scPrefs.muteOrderNotifications && sc) {
-      if (!isActor(sc._id)) {
-        rooms.add(userRoom(sc._id));
-        userIds.add(String(sc._id));
-      }
-    } else if (scPrefs.muteOrderNotifications) {
-      playSound = false;
-    }
+    addOwner(scPrefs.muteOrderNotifications);
   } else if (event === "orderUpdated") {
+    addGuestTable();
     // Status changed or payment changed. Preparers and deliverers both care,
     // because the state machine may be advancing on either side.
     for (const s of staffList) {
@@ -154,15 +175,9 @@ const resolveRecipients = async ({
       rooms.add(userRoom(s._id));
       userIds.add(String(s._id));
     }
-    if (!scPrefs.muteOrderNotifications && sc) {
-      if (!isActor(sc._id)) {
-        rooms.add(userRoom(sc._id));
-        userIds.add(String(sc._id));
-      }
-    } else if (scPrefs.muteOrderNotifications) {
-      playSound = false;
-    }
+    addOwner(scPrefs.muteOrderNotifications);
   } else if (event === "orderReady") {
+    addGuestTable();
     // Only deliverers care that an order is ready for pickup.
     for (const s of staffList) {
       if (isActor(s._id)) continue;
@@ -173,15 +188,9 @@ const resolveRecipients = async ({
       rooms.add(userRoom(s._id));
       userIds.add(String(s._id));
     }
-    if (!scPrefs.muteOrderNotifications && sc) {
-      if (!isActor(sc._id)) {
-        rooms.add(userRoom(sc._id));
-        userIds.add(String(sc._id));
-      }
-    } else if (scPrefs.muteOrderNotifications) {
-      playSound = false;
-    }
+    addOwner(scPrefs.muteOrderNotifications);
   } else if (event === "orderDelivered") {
+    addGuestTable();
     // Deliverers already know (they did it). Preparers might want the
     // "closed" signal, deliverers on other tables can ignore.
     for (const s of staffList) {
@@ -193,14 +202,7 @@ const resolveRecipients = async ({
       rooms.add(userRoom(s._id));
       userIds.add(String(s._id));
     }
-    if (!scPrefs.muteOrderNotifications && sc) {
-      if (!isActor(sc._id)) {
-        rooms.add(userRoom(sc._id));
-        userIds.add(String(sc._id));
-      }
-    } else if (scPrefs.muteOrderNotifications) {
-      playSound = false;
-    }
+    addOwner(scPrefs.muteOrderNotifications);
   } else if (event === "supportNotification") {
     // Support calls are a floor concern → deliverers only.
     for (const s of staffList) {
@@ -212,14 +214,7 @@ const resolveRecipients = async ({
       rooms.add(userRoom(s._id));
       userIds.add(String(s._id));
     }
-    if (!scPrefs.muteSupportNotifications && sc) {
-      if (!isActor(sc._id)) {
-        rooms.add(userRoom(sc._id));
-        userIds.add(String(sc._id));
-      }
-    } else if (scPrefs.muteSupportNotifications) {
-      playSound = false;
-    }
+    addOwner(scPrefs.muteSupportNotifications);
   } else {
     logger.warn(
       `[NOTIFICATIONS] Unknown event '${event}', defaulting to tenant room`,
@@ -227,7 +222,14 @@ const resolveRecipients = async ({
     rooms.add(tenantRoom(superClientId));
   }
 
-  return { rooms: Array.from(rooms), userIds: Array.from(userIds), playSound };
+  for (const r of rooms) silentRooms.delete(r);
+  return {
+    rooms: Array.from(rooms),
+    silentRooms: Array.from(silentRooms),
+    userIds: Array.from(userIds),
+    // Kept for callers that read it: true when at least one room rings.
+    playSound: rooms.size > 0,
+  };
 };
 
 /**
@@ -238,15 +240,16 @@ const resolveRecipients = async ({
  */
 const emitToRecipients = async (io, args) => {
   const { payload, ...rest } = args;
-  const { rooms, playSound } = await resolveRecipients(rest);
-
-  const finalPayload = { ...payload, playSound };
+  const { rooms, silentRooms, playSound } = await resolveRecipients(rest);
 
   for (const room of rooms) {
-    io.to(room).emit(rest.event, finalPayload);
+    io.to(room).emit(rest.event, { ...payload, playSound: true });
+  }
+  for (const room of silentRooms) {
+    io.to(room).emit(rest.event, { ...payload, playSound: false });
   }
 
-  return { rooms, playSound };
+  return { rooms, silentRooms, playSound };
 };
 
 module.exports = {
@@ -258,4 +261,5 @@ module.exports = {
   planRoom,
   tableRoom,
   userRoom,
+  guestTableRoom,
 };

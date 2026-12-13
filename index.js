@@ -13,7 +13,11 @@ const { Support } = require("./models/Support");
 const {
   createSupportRequest,
 } = require("./controllers/SupportRequestController");
-const { emitToRecipients } = require("./Helpers/notificationRecipients");
+const {
+  emitToRecipients,
+  guestTableRoom,
+} = require("./Helpers/notificationRecipients");
+const { Table } = require("./models/Table");
 
 // Route imports
 const productRoutes = require("./routes/productRoutes");
@@ -151,8 +155,19 @@ io.on("connection", async (socket) => {
       return socket.disconnect();
     }
 
+    // Guest (table QR token). Its token carries the owner's id plus a table,
+    // so it must NOT be treated as the owner: guests only follow their own
+    // table and receive tenant-wide config (brand color, edit window).
+    const guestTableId = decoded?.table?.id ? String(decoded.table.id) : null;
+
+    if (guestTableId) {
+      socket.join(`tenant:${user._id}`); // tenantConfigChanged, deleteOrder
+      socket.join(guestTableRoom(guestTableId));
+      logger.info(`[SOCKET] Guest joined table ${guestTableId}`);
+    }
+
     // ── SuperClient ──────────────────────────────────────────
-    if (user.role === "superClient") {
+    else if (user.role === "superClient") {
       socket.join(user._id.toString()); // legacy room
       socket.join(`tenant:${user._id}`); // new tenant room
       socket.join(`user:${user._id}`); // direct room
@@ -194,11 +209,18 @@ io.on("connection", async (socket) => {
     socket.on("supportRequest", async (data) => {
       console.log("requesting support");
 
-      const { tableNumber, requestType, requestTypeName } = data;
+      const { requestType, requestTypeName } = data;
+      let { tableNumber } = data;
       const superClientId =
         user.role === "client" ? user.superClient : user._id;
 
       try {
+        // A guest can only call for the table their QR token is for.
+        if (guestTableId) {
+          const own = await Table.findById(guestTableId).select("number");
+          if (own) tableNumber = own.number;
+        }
+
         // Save to database
         const supportRequest = await createSupportRequest({
           tableNumber,
@@ -206,13 +228,15 @@ io.on("connection", async (socket) => {
           superClientId,
         });
 
-        // Notify the right staff (role- and scope-aware).
-        // `table: null` means we skip scope filtering for support requests
-        // (they are time-sensitive and we prefer over-notify over drop).
+        // Notify the right staff (role- and scope-aware): deliverers
+        // assigned to this table or its plan, plus unrestricted deliverers.
+        const table = await Table.findById(supportRequest.table).select(
+          "_id plan number",
+        );
         await emitToRecipients(io, {
           event: "supportNotification",
           superClientId,
-          table: null,
+          table,
           payload: {
             tableNumber,
             requestType,
