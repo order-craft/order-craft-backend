@@ -538,17 +538,27 @@ const getRevenueByTableArchived = async (req, res) => {
   const { from, to } = req.query;
 
   // Optional date range — if either is missing, no date filter is applied.
+  // A full timestamp (e.g. "2026-12-13T23:00:00.000Z") is used as sent, so the
+  // client can pass the exact start and end of its local day. A bare date
+  // ("2026-12-13") still widens to the whole day, as before.
+  const isDateOnly = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value));
   const dateFilter = {};
   if (from || to) {
     dateFilter.timestamp = {};
     if (from) {
       const f = new Date(from);
-      f.setHours(0, 0, 0, 0);
+      if (Number.isNaN(f.getTime())) {
+        return res.status(400).json({ message: "Invalid 'from' date" });
+      }
+      if (isDateOnly(from)) f.setHours(0, 0, 0, 0);
       dateFilter.timestamp.$gte = f;
     }
     if (to) {
       const t = new Date(to);
-      t.setHours(23, 59, 59, 999);
+      if (Number.isNaN(t.getTime())) {
+        return res.status(400).json({ message: "Invalid 'to' date" });
+      }
+      if (isDateOnly(to)) t.setHours(23, 59, 59, 999);
       dateFilter.timestamp.$lte = t;
     }
   }
