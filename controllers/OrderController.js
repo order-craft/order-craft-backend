@@ -1,5 +1,5 @@
 const Order = require("../models/Order");
-const Bill = require("../models/Bill");
+const { accrueOrderCommission } = require("../Helpers/billing");
 const User = require("../models/User");
 const PaymentMethod = require("../models/PaymentMethod");
 const Product = require("../models/Product");
@@ -849,21 +849,12 @@ const confirmSelectedPayments = async (req, res) => {
             continue;
           }
 
-          // Update super client's bill
-          if (order.superClientId) {
-            const bill = await Bill.findOne({
-              client: order.superClientId,
-            }).session(session);
-            if (bill) {
-              const commission = order.totalPrice * 0.04;
-              bill.totalAmount += commission;
-              await bill.save({ session });
-            } else {
-              console.warn(
-                `No bill found for superClient ${order.superClientId}`,
-              );
-            }
-          }
+          // Update super client's bill (commission plan only)
+          await accrueOrderCommission(
+            order.superClientId,
+            order.totalPrice,
+            session,
+          );
 
           // Set payment methods
           const hasSomeProductWithPaymentMethod = order.products.some(
@@ -1051,23 +1042,12 @@ const confirmNotDineinSelectedOrder = async (req, res) => {
           );
         }
 
-        // 5. Update the super-client’s bill (4% commission on totalPrice)
-        const billSuperClientId = order.superClientId;
-        if (billSuperClientId) {
-          const bill = await Bill.findOne({
-            client: billSuperClientId,
-          }).session(session);
-          if (bill) {
-            const commission = order.totalPrice * 0.04;
-            bill.totalAmount += commission;
-            await bill.save({ session });
-            console.log(
-              `Updated bill for superClient ${billSuperClientId}. New total: ${bill.totalAmount}`,
-            );
-          } else {
-            console.warn(`No bill found for superClient ${billSuperClientId}`);
-          }
-        }
+        // 5. Update the super-client’s bill (commission plan only)
+        await accrueOrderCommission(
+          order.superClientId,
+          order.totalPrice,
+          session,
+        );
 
         // 6. Update each product’s payedQuantity and paymentMethod
         order.products = order.products.map((product) => {
@@ -1316,21 +1296,12 @@ const confirmSelectedNotDineinProductsPayments = async (req, res) => {
           order.status = "archived";
           order.user = superID;
 
-          // Update the super client's bill (4% commission on totalPrice)
-          if (order.superClientId) {
-            const bill = await Bill.findOne({
-              client: order.superClientId,
-            }).session(session);
-            if (bill) {
-              const commission = order.totalPrice * 0.04;
-              bill.totalAmount += commission;
-              await bill.save({ session });
-            } else {
-              console.warn(
-                `No bill found for superClient ${order.superClientId._id}`,
-              );
-            }
-          }
+          // Update the super client's bill (commission plan only)
+          await accrueOrderCommission(
+            order.superClientId,
+            order.totalPrice,
+            session,
+          );
 
           // Decrement inventory (exactly once per order)
           if (!order.inventoryConsumed) {
@@ -1534,21 +1505,12 @@ const confirmSelectedProductsPayments = async (req, res) => {
             order.paymentMethod = paymentMethod;
             order.paymentMethodName = methodName;
           }
-          // Update super client's bill
-          if (order.superClientId) {
-            const bill = await Bill.findOne({
-              client: order.superClientId._id,
-            }).session(session);
-            if (bill) {
-              const commission = order.totalPrice * 0.04;
-              bill.totalAmount += commission;
-              await bill.save({ session });
-            } else {
-              console.warn(
-                `No bill found for superClient ${order.superClientId._id}`,
-              );
-            }
-          }
+          // Update super client's bill (commission plan only)
+          await accrueOrderCommission(
+            order.superClientId,
+            order.totalPrice,
+            session,
+          );
           // Decrement inventory (exactly once per order)
           if (!order.inventoryConsumed) {
             const decrementResult = await decrementForOrder(order, session);

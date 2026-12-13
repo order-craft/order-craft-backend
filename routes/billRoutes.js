@@ -4,6 +4,7 @@ const {
   getAllBills,
   getBillByClient,
   updateBill,
+  updateBillingPlan,
   deleteBill,
   getTransactionsByClient,
   getTotalRevenue,
@@ -24,6 +25,7 @@ router.get("/current", verifySuperClient, getBillByClient);
 // router.get("/dashboard/outstanding", getOutstandingBalance);
 
 router.put("/bills/:clientId", requireInternalKey, updateBill);
+router.put("/bills/:clientId/plan", requireInternalKey, updateBillingPlan);
 router.delete("/bills/:clientId", requireInternalKey, deleteBill);
 router.get(
   "/bills/:clientId/transactions",
